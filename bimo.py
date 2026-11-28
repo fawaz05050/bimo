@@ -5,6 +5,7 @@ import random
 import re
 import subprocess
 import threading
+import time
 import tkinter as tk
 import webbrowser
 from tkinter import scrolledtext
@@ -12,6 +13,12 @@ from tkinter import scrolledtext
 NAME = "BIMO"
 HOME = os.path.expanduser("~")
 NOTES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "notes.txt")
+
+WAKE = "hey bimo"
+CONFIDENCE = 0.6      # raise if BIMO wakes by itself, lower if it ignores you
+AWAKE_SECONDS = 10    # how long BIMO waits for a command after "Hey BIMO"
+
+NO_WINDOW = subprocess.CREATE_NO_WINDOW
 
 APPS = {
     "notepad": "notepad",
@@ -52,21 +59,48 @@ COMMANDS = [
 ] + [f"open {name}" for name in list(APPS) + list(FOLDERS)]
 
 
-# ---------- Messages to the window ----------
-log_queue = queue.Queue()
+# ---------- Shared state ----------
+log_queue = queue.Queue()        # messages for the window
+voice_events = queue.Queue()     # phrases heard by the wake-word listener
 speech_lock = threading.Lock()
+rec_lock = threading.Lock()
+busy = threading.Event()         # set while BIMO is talking or working
+recognizer = None
+wake_on = False
+awake_until = 0
 
 
 def post(who, text=""):
     log_queue.put((who, text))
 
 
-# ---------- Voice ----------
+def drain_voice():
+    while True:
+        try:
+            voice_events.get_nowait()
+        except queue.Empty:
+            break
+
+
+class Busy:
+    """Ignore the microphone while BIMO talks, so it doesn't hear itself."""
+
+    def __enter__(self):
+        busy.set()
+
+    def __exit__(self, *args):
+        if wake_on:
+            time.sleep(0.6)
+            drain_voice()
+        busy.clear()
+
+
+# ---------- Voice out ----------
 def ps(script):
     result = subprocess.run(
         ["powershell", "-NoProfile", "-Command", script],
         capture_output=True, text=True,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        stdin=subprocess.DEVNULL, creationflags=NO_WINDOW,
     )
     return result.stdout.strip()
 
@@ -85,6 +119,7 @@ def say(text):
     speak(text)
 
 
+# ---------- One-shot listening (Mic button, searches, notes) ----------
 def listen(phrases=None):
     if phrases:
         items = ",".join("'" + p + "'" for p in phrases)
@@ -113,8 +148,8 @@ def listen(phrases=None):
     )
     proc = subprocess.Popen(
         ["powershell", "-NoProfile", "-Command", script],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, creationflags=NO_WINDOW,
     )
     proc.stdout.readline()
     post("sys", "Listening... speak now.")
@@ -124,9 +159,83 @@ def listen(phrases=None):
     return out.strip()
 
 
+# ---------- Always-on listening (Hey BIMO) ----------
+def read_recognizer(proc):
+    for line in proc.stdout:
+        line = line.strip()
+        if "|" not in line:
+            continue
+        conf, text = line.split("|", 1)
+        try:
+            conf = float(conf.replace(",", "."))
+        except ValueError:
+            continue
+        if conf >= CONFIDENCE and not busy.is_set():
+            voice_events.put(text.strip().lower())
+
+
+def start_recognizer():
+    global recognizer
+    with rec_lock:
+        if recognizer is not None:
+            return True
+        items = ",".join("'" + p + "'" for p in COMMANDS)
+        script = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$e = New-Object System.Speech.Recognition.SpeechRecognitionEngine("
+            "[System.Globalization.CultureInfo]'en-US'); "
+            "$c = New-Object System.Speech.Recognition.Choices; "
+            f"foreach ($p in @({items})) {{ $c.Add($p) }}; "
+            "$g1 = New-Object System.Speech.Recognition.GrammarBuilder; "
+            f"$g1.Append('{WAKE}'); "
+            "$e.LoadGrammar((New-Object System.Speech.Recognition.Grammar($g1))); "
+            "$g2 = New-Object System.Speech.Recognition.GrammarBuilder; "
+            "$g2.Append($c); "
+            "$e.LoadGrammar((New-Object System.Speech.Recognition.Grammar($g2))); "
+            "$g3 = New-Object System.Speech.Recognition.GrammarBuilder; "
+            f"$g3.Append('{WAKE}'); $g3.Append($c); "
+            "$e.LoadGrammar((New-Object System.Speech.Recognition.Grammar($g3))); "
+            "$e.SetInputToDefaultAudioDevice(); "
+            "[Console]::Out.WriteLine('READY'); [Console]::Out.Flush(); "
+            "while ($true) { "
+            "$r = $e.Recognize([TimeSpan]::FromSeconds(10)); "
+            "if ($r) { [Console]::Out.WriteLine(('{0:N2}|{1}' -f $r.Confidence, $r.Text)); "
+            "[Console]::Out.Flush() } }"
+        )
+        proc = subprocess.Popen(
+            ["powershell", "-NoProfile", "-Command", script],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, creationflags=NO_WINDOW,
+        )
+        if not proc.stdout.readline():
+            proc.kill()
+            return False
+        recognizer = proc
+        threading.Thread(target=read_recognizer, args=(proc,), daemon=True).start()
+        return True
+
+
+def stop_recognizer():
+    global recognizer
+    with rec_lock:
+        if recognizer is not None:
+            recognizer.terminate()
+            try:
+                recognizer.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                recognizer.kill()
+            recognizer = None
+
+
 def ask(prompt):
-    say(prompt)
-    answer = listen()
+    """Pause the wake-word listener, ask a question, return the spoken answer."""
+    stop_recognizer()
+    try:
+        say(prompt)
+        answer = listen()
+    finally:
+        if wake_on:
+            start_recognizer()
     if answer:
         post("You", answer)
     else:
@@ -247,7 +356,8 @@ def open_app(command):
             return
     for name, exe in APPS.items():
         if name in command:
-            subprocess.Popen(f"start {exe}", shell=True)
+            subprocess.Popen(f"start {exe}", shell=True, stdin=subprocess.DEVNULL,
+                             creationflags=NO_WINDOW)
             say(f"Opening {name}.")
             return
     say("I don't know that yet.")
@@ -265,7 +375,7 @@ def search_web(command):
 def help_me():
     say("I can tell the time and date, open apps and folders, search the web, "
         "change the volume, take screenshots, check battery and memory, "
-        "set timers, keep notes, and tell jokes.")
+        "set timers, keep notes, and tell jokes. Say Hey BIMO to wake me up.")
 
 
 # ---------- Brain ----------
@@ -319,13 +429,57 @@ def handle(command):
     return True
 
 
+def run_voice_command(command):
+    if command == "search":
+        query = ask("What should I search for?")
+        return handle("search " + query) if query else True
+    if command == "make a note":
+        text = ask("What should I note?")
+        return handle("note " + text) if text else True
+    return handle(command)
+
+
+def process_voice(text):
+    """Handle one phrase heard by the wake-word listener."""
+    global awake_until
+    post("sys", f"(heard: {text})")
+
+    if text == WAKE:
+        say("Yes?")
+        awake_until = time.time() + AWAKE_SECONDS
+        return True
+    if text.startswith(WAKE + " "):
+        command = text[len(WAKE) + 1:]
+    elif time.time() < awake_until:
+        command = text
+    else:
+        return True  # not awake: ignore
+
+    awake_until = 0
+    post("You", command)
+    return run_voice_command(command)
+
+
+def voice_worker():
+    while True:
+        text = voice_events.get()
+        if not wake_on:
+            continue
+        with Busy():
+            try:
+                if not process_voice(text):
+                    post("QUIT")
+            except Exception as error:
+                post("sys", f"Error: {error}")
+
+
 # ---------- Window ----------
 BG = "#0f172a"
 PANEL = "#111827"
 
 root = tk.Tk()
 root.title("BIMO")
-root.geometry("460x620")
+root.geometry("460x640")
 root.configure(bg=BG)
 
 chat = scrolledtext.ScrolledText(
@@ -337,8 +491,16 @@ chat.tag_config("bimo", foreground="#60a5fa")
 chat.tag_config("you", foreground="#86efac")
 chat.tag_config("sys", foreground="#9ca3af")
 
+wake_var = tk.BooleanVar(value=False)
+wake_check = tk.Checkbutton(
+    root, text="Hey BIMO (hands-free listening)", variable=wake_var,
+    bg=BG, fg="#e5e7eb", selectcolor=PANEL, activebackground=BG,
+    activeforeground="white", font=("Segoe UI", 10),
+)
+wake_check.pack(anchor="w", padx=12)
+
 bottom = tk.Frame(root, bg=BG)
-bottom.pack(fill="x", padx=10, pady=(0, 10))
+bottom.pack(fill="x", padx=10, pady=(4, 10))
 
 entry = tk.Entry(
     bottom, font=("Segoe UI", 11), bg="#1f2937", fg="white",
@@ -369,19 +531,23 @@ def append(who, text):
 
 
 def poll():
+    global wake_on
     while True:
         try:
             who, text = log_queue.get_nowait()
         except queue.Empty:
             break
         if who == "QUIT":
-            root.destroy()
+            on_close()
             return
         elif who == "MIC":
             if text == "off":
                 mic_btn.config(state="disabled", text="Listening...")
             else:
                 mic_btn.config(state="normal", text="Mic")
+        elif who == "WAKE_OFF":
+            wake_on = False
+            wake_var.set(False)
         else:
             append(who, text)
     root.after(100, poll)
@@ -392,8 +558,9 @@ def run_in_thread(fn, *args):
 
 
 def process_typed(text):
-    if not handle(text):
-        post("QUIT")
+    with Busy():
+        if not handle(text):
+            post("QUIT")
 
 
 def on_send(event=None):
@@ -407,37 +574,63 @@ def on_send(event=None):
 
 def voice_session():
     post("MIC", "off")
-    try:
-        heard = listen(COMMANDS)
-        if not heard:
-            say("I didn't catch that.")
-            return
-        post("You", heard)
-        if heard == "search":
-            query = ask("What should I search for?")
-            keep = handle("search " + query) if query else True
-        elif heard == "make a note":
-            text = ask("What should I note?")
-            keep = handle("note " + text) if text else True
-        else:
-            keep = handle(heard)
-        if not keep:
-            post("QUIT")
-    finally:
-        post("MIC", "on")
+    stop_recognizer()
+    with Busy():
+        try:
+            heard = listen(COMMANDS)
+            if not heard:
+                say("I didn't catch that.")
+                return
+            post("You", heard)
+            if not run_voice_command(heard):
+                post("QUIT")
+        finally:
+            if wake_on:
+                start_recognizer()
+            post("MIC", "on")
 
 
 def on_mic():
     run_in_thread(voice_session)
 
 
+def apply_wake(on):
+    if on:
+        if start_recognizer():
+            post("sys", "Hey BIMO is ON. Say 'Hey BIMO', wait for 'Yes?', "
+                        "then give a command. Or say it all at once.")
+        else:
+            post("sys", "I couldn't start the microphone. "
+                        "Check Windows microphone settings.")
+            post("WAKE_OFF")
+    else:
+        stop_recognizer()
+        post("sys", "Hey BIMO is OFF.")
+
+
+def on_wake_toggle():
+    global wake_on
+    wake_on = bool(wake_var.get())
+    run_in_thread(apply_wake, wake_on)
+
+
+def on_close():
+    stop_recognizer()
+    root.destroy()
+
+
 entry.bind("<Return>", on_send)
 send_btn.config(command=on_send)
 mic_btn.config(command=on_mic)
+wake_check.config(command=on_wake_toggle)
+root.protocol("WM_DELETE_WINDOW", on_close)
 
-post("sys", "Type a command and press Enter, or tap Mic to speak.\n"
+post("sys", "Type a command and press Enter, tap Mic, or tick 'Hey BIMO' "
+            "for hands-free.\n"
             "Try: what time is it, open notepad, tell me a joke, what can you do.")
+run_in_thread(voice_worker)
 run_in_thread(say, "Hello, I'm BIMO.")
 entry.focus()
 poll()
 root.mainloop()
+stop_recognizer()
