@@ -1,10 +1,13 @@
 import datetime
 import os
+import queue
 import random
 import re
 import subprocess
 import threading
+import tkinter as tk
 import webbrowser
+from tkinter import scrolledtext
 
 NAME = "BIMO"
 HOME = os.path.expanduser("~")
@@ -39,19 +42,23 @@ NUMBER_WORDS = {
     "twenty": 20, "thirty": 30,
 }
 
-# NEW: wake word settings
-WAKE_PHRASES = ["hey bimo", "hey beemo", "hey bee mo", "hey bemo"]
-WAKE_CONFIDENCE = 0.5
-
 COMMANDS = [
     "what time is it", "what is the date", "hello", "what can you do",
     "open youtube", "search", "make a note", "read my notes",
     "volume up", "volume down", "mute", "take a screenshot",
     "battery status", "memory status", "tell me a joke",
     "set timer one minute", "set timer five minutes", "set timer ten minutes",
-    "hands free mode", "stop listening",
     "exit", "goodbye",
 ] + [f"open {name}" for name in list(APPS) + list(FOLDERS)]
+
+
+# ---------- Messages to the window ----------
+log_queue = queue.Queue()
+speech_lock = threading.Lock()
+
+
+def post(who, text=""):
+    log_queue.put((who, text))
 
 
 # ---------- Voice ----------
@@ -59,20 +66,22 @@ def ps(script):
     result = subprocess.run(
         ["powershell", "-NoProfile", "-Command", script],
         capture_output=True, text=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
     )
     return result.stdout.strip()
 
 
 def speak(text):
     safe = text.replace("'", "''")
-    ps(
-        "Add-Type -AssemblyName System.Speech; "
-        f"(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{safe}')"
-    )
+    with speech_lock:
+        ps(
+            "Add-Type -AssemblyName System.Speech; "
+            f"(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{safe}')"
+        )
 
 
 def say(text):
-    print(f"{NAME}: {text}")
+    post("BIMO", text)
     speak(text)
 
 
@@ -105,105 +114,24 @@ def listen(phrases=None):
     proc = subprocess.Popen(
         ["powershell", "-NoProfile", "-Command", script],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
     )
     proc.stdout.readline()
-    print("BIMO: Listening... speak now.")
+    post("sys", "Listening... speak now.")
     out, err = proc.communicate()
     if err.strip():
-        print("Mic error:", err.strip()[:300])
+        post("sys", "Mic error: " + err.strip()[:200])
     return out.strip()
 
 
-# NEW: waits until it hears "Hey BIMO"
-def wait_for_wake():
-    items = ",".join("'" + p + "'" for p in WAKE_PHRASES)
-    script = (
-        "Add-Type -AssemblyName System.Speech; "
-        "$e = New-Object System.Speech.Recognition.SpeechRecognitionEngine("
-        "[System.Globalization.CultureInfo]'en-US'); "
-        "$c = New-Object System.Speech.Recognition.Choices; "
-        f"foreach ($p in @({items})) {{ $c.Add($p) }}; "
-        "$gb = New-Object System.Speech.Recognition.GrammarBuilder; "
-        "$gb.Append($c); "
-        "$e.LoadGrammar((New-Object System.Speech.Recognition.Grammar($gb))); "
-        "$e.SetInputToDefaultAudioDevice(); "
-        "[Console]::Out.WriteLine('READY'); [Console]::Out.Flush(); "
-        "while ($true) { "
-        "$r = $e.Recognize([TimeSpan]::FromSeconds(30)); "
-        "if ($r -and $r.Confidence -gt " + str(WAKE_CONFIDENCE) + ") { "
-        "[Console]::Out.WriteLine('WAKE'); [Console]::Out.Flush(); break } }"
-    )
-    proc = subprocess.Popen(
-        ["powershell", "-NoProfile", "-Command", script],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    try:
-        ready = proc.stdout.readline()
-        if not ready.strip():
-            print("Mic error:", proc.stderr.read().strip()[:300])
-            return False
-        print("BIMO: Waiting for 'Hey BIMO'... (Ctrl+C to stop)")
-        line = proc.stdout.readline()
-        return line.strip() == "WAKE"
-    finally:
-        proc.kill()
-        proc.wait()
-
-
-# NEW: one spoken command, including follow-up questions
-def voice_to_command():
-    cmd = listen(COMMANDS)
-    if not cmd:
+def ask(prompt):
+    say(prompt)
+    answer = listen()
+    if answer:
+        post("You", answer)
+    else:
         say("I didn't catch that.")
-        return None
-    print(f"You said: {cmd}")
-
-    if cmd == "search":
-        say("What should I search for?")
-        query = listen()
-        if not query:
-            say("I didn't catch that.")
-            return None
-        print(f"You said: {query}")
-        return "search " + query
-
-    if cmd == "make a note":
-        say("What should I note?")
-        text = listen()
-        if not text:
-            say("I didn't catch that.")
-            return None
-        print(f"You said: {text}")
-        return "note " + text
-
-    return cmd
-
-
-# NEW: hands-free mode
-def hands_free():
-    say("Hands free mode on. Say Hey BIMO, then your command. "
-        "Say stop listening to leave.")
-    try:
-        while True:
-            if not wait_for_wake():
-                say("I lost the microphone. Leaving hands free mode.")
-                return True
-            say("Yes?")
-            cmd = voice_to_command()
-            if cmd is None:
-                continue
-            if cmd == "stop listening":
-                say("Leaving hands free mode.")
-                return True
-            if "hands free" in cmd:
-                say("I'm already in hands free mode.")
-                continue
-            if not handle(cmd):
-                return False
-    except KeyboardInterrupt:
-        print()
-        say("Leaving hands free mode.")
-        return True
+    return answer
 
 
 # ---------- Skills ----------
@@ -297,9 +225,8 @@ def read_notes():
     if not notes:
         say("You have no notes yet.")
         return
-    print("--- Your notes ---")
-    for i, n in enumerate(notes, 1):
-        print(f"{i}. {n}")
+    listing = "\n".join(f"{i}. {n}" for i, n in enumerate(notes, 1))
+    post("sys", "Your notes:\n" + listing)
     say(f"You have {len(notes)} notes. The latest is: {notes[-1]}")
 
 
@@ -338,7 +265,7 @@ def search_web(command):
 def help_me():
     say("I can tell the time and date, open apps and folders, search the web, "
         "change the volume, take screenshots, check battery and memory, "
-        "set timers, keep notes, tell jokes, and listen hands free.")
+        "set timers, keep notes, and tell jokes.")
 
 
 # ---------- Brain ----------
@@ -350,8 +277,6 @@ def handle(command):
     if command in ("exit", "quit", "bye", "goodbye"):
         say("Goodbye!")
         return False
-    elif "hands free" in command or "hands-free" in command:
-        return hands_free()
     elif "timer" in command or command.startswith("remind"):
         set_timer(command)
     elif command.startswith("note "):
@@ -394,14 +319,125 @@ def handle(command):
     return True
 
 
-# ---------- Main loop ----------
-say("Hello, I'm BIMO. Type a command, press Enter to speak, "
-    "or type 'hands free'.")
-running = True
-while running:
-    typed = input("You (Enter to speak): ")
-    if typed.strip() == "":
-        typed = voice_to_command()
-        if typed is None:
-            continue
-    running = handle(typed)
+# ---------- Window ----------
+BG = "#0f172a"
+PANEL = "#111827"
+
+root = tk.Tk()
+root.title("BIMO")
+root.geometry("460x620")
+root.configure(bg=BG)
+
+chat = scrolledtext.ScrolledText(
+    root, wrap="word", state="disabled", bg=PANEL, fg="#e5e7eb",
+    font=("Segoe UI", 11), bd=0, padx=12, pady=12,
+)
+chat.pack(fill="both", expand=True, padx=10, pady=(10, 6))
+chat.tag_config("bimo", foreground="#60a5fa")
+chat.tag_config("you", foreground="#86efac")
+chat.tag_config("sys", foreground="#9ca3af")
+
+bottom = tk.Frame(root, bg=BG)
+bottom.pack(fill="x", padx=10, pady=(0, 10))
+
+entry = tk.Entry(
+    bottom, font=("Segoe UI", 11), bg="#1f2937", fg="white",
+    insertbackground="white", relief="flat",
+)
+entry.pack(side="left", fill="x", expand=True, ipady=8)
+
+mic_btn = tk.Button(
+    bottom, text="Mic", width=10, bg="#2563eb", fg="white",
+    relief="flat", font=("Segoe UI", 10, "bold"),
+)
+mic_btn.pack(side="right", padx=(6, 0), ipady=4)
+
+send_btn = tk.Button(
+    bottom, text="Send", width=7, bg="#374151", fg="white",
+    relief="flat", font=("Segoe UI", 10, "bold"),
+)
+send_btn.pack(side="right", padx=(6, 0), ipady=4)
+
+
+def append(who, text):
+    label = {"BIMO": "BIMO: ", "You": "You: "}.get(who, "")
+    tag = {"BIMO": "bimo", "You": "you"}.get(who, "sys")
+    chat.configure(state="normal")
+    chat.insert("end", label + text + "\n\n", tag)
+    chat.configure(state="disabled")
+    chat.see("end")
+
+
+def poll():
+    while True:
+        try:
+            who, text = log_queue.get_nowait()
+        except queue.Empty:
+            break
+        if who == "QUIT":
+            root.destroy()
+            return
+        elif who == "MIC":
+            if text == "off":
+                mic_btn.config(state="disabled", text="Listening...")
+            else:
+                mic_btn.config(state="normal", text="Mic")
+        else:
+            append(who, text)
+    root.after(100, poll)
+
+
+def run_in_thread(fn, *args):
+    threading.Thread(target=fn, args=args, daemon=True).start()
+
+
+def process_typed(text):
+    if not handle(text):
+        post("QUIT")
+
+
+def on_send(event=None):
+    text = entry.get().strip()
+    if not text:
+        return
+    entry.delete(0, "end")
+    post("You", text)
+    run_in_thread(process_typed, text)
+
+
+def voice_session():
+    post("MIC", "off")
+    try:
+        heard = listen(COMMANDS)
+        if not heard:
+            say("I didn't catch that.")
+            return
+        post("You", heard)
+        if heard == "search":
+            query = ask("What should I search for?")
+            keep = handle("search " + query) if query else True
+        elif heard == "make a note":
+            text = ask("What should I note?")
+            keep = handle("note " + text) if text else True
+        else:
+            keep = handle(heard)
+        if not keep:
+            post("QUIT")
+    finally:
+        post("MIC", "on")
+
+
+def on_mic():
+    run_in_thread(voice_session)
+
+
+entry.bind("<Return>", on_send)
+send_btn.config(command=on_send)
+mic_btn.config(command=on_mic)
+
+post("sys", "Type a command and press Enter, or tap Mic to speak.\n"
+            "Try: what time is it, open notepad, tell me a joke, what can you do.")
+run_in_thread(say, "Hello, I'm BIMO.")
+entry.focus()
+poll()
+root.mainloop()
