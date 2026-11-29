@@ -1,4 +1,5 @@
 import datetime
+import math
 import os
 import queue
 import random
@@ -11,12 +12,18 @@ import webbrowser
 from tkinter import scrolledtext
 
 NAME = "BIMO"
+SAY_AS = "Beemo"      # how the voice pronounces BIMO (try "Bee mo" or "Bimmo")
 HOME = os.path.expanduser("~")
-NOTES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "notes.txt")
+ASSET_DIR = os.path.dirname(os.path.abspath(__file__))
+NOTES_FILE = os.path.join(ASSET_DIR, "notes.txt")
+CHAR_PNG = os.path.join(ASSET_DIR, "bimo_character.png")
+ICON_PNG = os.path.join(ASSET_DIR, "bimo_icon.png")
 
 WAKE = "hey bimo"
 CONFIDENCE = 0.6      # raise if BIMO wakes by itself, lower if it ignores you
 AWAKE_SECONDS = 10    # how long BIMO waits for a command after "Hey BIMO"
+SHOW_CHAT_AT_START = False   # True = open the chat window when BIMO starts
+TRANSPARENT = "#010101"
 
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
 
@@ -60,7 +67,7 @@ COMMANDS = [
 
 
 # ---------- Shared state ----------
-log_queue = queue.Queue()        # messages for the window
+log_queue = queue.Queue()        # messages for the window and character
 voice_events = queue.Queue()     # phrases heard by the wake-word listener
 speech_lock = threading.Lock()
 rec_lock = threading.Lock()
@@ -68,6 +75,10 @@ busy = threading.Event()         # set while BIMO is talking or working
 recognizer = None
 wake_on = False
 awake_until = 0
+
+char_state = {"mode": "idle"}    # idle, speaking or listening
+bubble_text = ""
+bubble_until = 0
 
 
 def post(who, text=""):
@@ -106,12 +117,20 @@ def ps(script):
 
 
 def speak(text):
-    safe = text.replace("'", "''")
-    with speech_lock:
-        ps(
-            "Add-Type -AssemblyName System.Speech; "
-            f"(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{safe}')"
-        )
+    post("STATE", "speaking")
+    try:
+        spoken = re.sub(r"\bbimo\b", SAY_AS, text, flags=re.IGNORECASE)
+        safe = spoken.replace("'", "''")
+        with speech_lock:
+            ps(
+                "Add-Type -AssemblyName System.Speech; "
+                "(New-Object System.Speech.Synthesis.SpeechSynthesizer)"
+                f".Speak('{safe}')"
+            )
+    except Exception as error:
+        post("sys", f"Voice error: {error}")
+    finally:
+        post("STATE", "idle")
 
 
 def say(text):
@@ -119,7 +138,7 @@ def say(text):
     speak(text)
 
 
-# ---------- One-shot listening (Mic button, searches, notes) ----------
+# ---------- One-shot listening (Mic, searches, notes) ----------
 def listen(phrases=None):
     if phrases:
         items = ",".join("'" + p + "'" for p in phrases)
@@ -152,8 +171,11 @@ def listen(phrases=None):
         stderr=subprocess.PIPE, text=True, creationflags=NO_WINDOW,
     )
     proc.stdout.readline()
+    post("STATE", "listening")
+    post("BUBBLE", "Listening...")
     post("sys", "Listening... speak now.")
     out, err = proc.communicate()
+    post("STATE", "idle")
     if err.strip():
         post("sys", "Mic error: " + err.strip()[:200])
     return out.strip()
@@ -473,17 +495,111 @@ def voice_worker():
                 post("sys", f"Error: {error}")
 
 
-# ---------- Window ----------
+# ---------- Character window (the floating BIMO) ----------
 BG = "#0f172a"
 PANEL = "#111827"
 
 root = tk.Tk()
 root.title("BIMO")
-root.geometry("460x640")
-root.configure(bg=BG)
+root.overrideredirect(True)
+root.attributes("-topmost", True)
+root.attributes("-transparentcolor", TRANSPARENT)
+root.configure(bg=TRANSPARENT)
+
+CW, CH = 300, 380
+sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+root.geometry(f"{CW}x{CH}+{sw - CW - 20}+{sh - CH - 60}")
+
+canvas = tk.Canvas(root, width=CW, height=CH, bg=TRANSPARENT,
+                   highlightthickness=0, bd=0)
+canvas.pack()
+
+
+def load_image(path):
+    try:
+        return tk.PhotoImage(file=path)
+    except tk.TclError:
+        return None
+
+
+char_img = load_image(CHAR_PNG)
+icon_img = load_image(ICON_PNG)
+if icon_img:
+    try:
+        root.iconphoto(True, icon_img)
+    except tk.TclError:
+        pass
+
+
+def rounded_rect(x1, y1, x2, y2, r, **kw):
+    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+           x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+           x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+    return canvas.create_polygon(pts, smooth=True, **kw)
+
+
+def draw_character():
+    canvas.delete("char")
+    t = time.time()
+    mode = char_state["mode"]
+    bob = math.sin(t * 2) * 3
+    cx, cy, r = CW // 2, 275 + bob, 100
+
+    # glowing ring behind the badge: cyan when speaking, green when listening
+    if mode in ("speaking", "listening"):
+        speed = 10 if mode == "speaking" else 8
+        color = "#67e8f9" if mode == "speaking" else "#86efac"
+        pr = r + 6 + (math.sin(t * speed) + 1) * 4
+        canvas.create_oval(cx - pr, cy - pr, cx + pr, cy + pr,
+                           outline=color, width=3, tags="char")
+
+    if char_img:
+        canvas.create_image(cx, cy, image=char_img, tags="char")
+    else:
+        canvas.create_oval(cx - r, cy - r, cx + r, cy + r, fill=BG,
+                           outline="#2563eb", width=4, tags="char")
+        canvas.create_text(cx, cy, text="BIMO", fill="#67e8f9",
+                           font=("Segoe UI", 28, "bold"), tags="char")
+
+    # status dot: green when "Hey BIMO" is on
+    dot = "#86efac" if wake_on else "#475569"
+    canvas.create_oval(cx + 55, cy + 55, cx + 75, cy + 75, fill=dot,
+                       outline=BG, width=3, tags="char")
+
+
+def draw_bubble():
+    canvas.delete("bubble")
+    if not bubble_text or time.time() > bubble_until:
+        return
+    txt = bubble_text if len(bubble_text) <= 150 else bubble_text[:147] + "..."
+    item = canvas.create_text(150, 145, text=txt, width=230, anchor="s",
+                              justify="center", fill="#0f172a",
+                              font=("Segoe UI", 10), tags="bubble")
+    x1, y1, x2, y2 = canvas.bbox(item)
+    pad = 10
+    rounded_rect(x1 - pad, y1 - pad, x2 + pad, y2 + pad, 14, fill="white",
+                 outline="#93c5fd", width=2, tags="bubble")
+    canvas.create_polygon(142, y2 + pad, 158, y2 + pad, 150, y2 + pad + 10,
+                          fill="white", outline="#93c5fd", tags="bubble")
+    canvas.tag_raise(item)
+
+
+def animate():
+    draw_character()
+    draw_bubble()
+    root.after(50, animate)
+
+
+# ---------- Chat window (opens when you click the character) ----------
+chat_win = tk.Toplevel(root)
+chat_win.title("BIMO")
+chat_win.geometry("460x640")
+chat_win.configure(bg=BG)
+chat_win.protocol("WM_DELETE_WINDOW", chat_win.withdraw)
+chat_win.withdraw()
 
 chat = scrolledtext.ScrolledText(
-    root, wrap="word", state="disabled", bg=PANEL, fg="#e5e7eb",
+    chat_win, wrap="word", state="disabled", bg=PANEL, fg="#e5e7eb",
     font=("Segoe UI", 11), bd=0, padx=12, pady=12,
 )
 chat.pack(fill="both", expand=True, padx=10, pady=(10, 6))
@@ -491,15 +607,15 @@ chat.tag_config("bimo", foreground="#60a5fa")
 chat.tag_config("you", foreground="#86efac")
 chat.tag_config("sys", foreground="#9ca3af")
 
-wake_var = tk.BooleanVar(value=False)
+wake_var = tk.BooleanVar(root, value=False)
 wake_check = tk.Checkbutton(
-    root, text="Hey BIMO (hands-free listening)", variable=wake_var,
+    chat_win, text="Hey BIMO (hands-free listening)", variable=wake_var,
     bg=BG, fg="#e5e7eb", selectcolor=PANEL, activebackground=BG,
     activeforeground="white", font=("Segoe UI", 10),
 )
 wake_check.pack(anchor="w", padx=12)
 
-bottom = tk.Frame(root, bg=BG)
+bottom = tk.Frame(chat_win, bg=BG)
 bottom.pack(fill="x", padx=10, pady=(4, 10))
 
 entry = tk.Entry(
@@ -531,7 +647,7 @@ def append(who, text):
 
 
 def poll():
-    global wake_on
+    global wake_on, bubble_text, bubble_until
     while True:
         try:
             who, text = log_queue.get_nowait()
@@ -548,8 +664,18 @@ def poll():
         elif who == "WAKE_OFF":
             wake_on = False
             wake_var.set(False)
+        elif who == "STATE":
+            char_state["mode"] = text
+            if text == "idle":
+                bubble_until = min(bubble_until, time.time() + 3)
+        elif who == "BUBBLE":
+            bubble_text = text
+            bubble_until = time.time() + 8
         else:
             append(who, text)
+            if who == "BIMO":
+                bubble_text = text
+                bubble_until = time.time() + 60
     root.after(100, poll)
 
 
@@ -559,8 +685,11 @@ def run_in_thread(fn, *args):
 
 def process_typed(text):
     with Busy():
-        if not handle(text):
-            post("QUIT")
+        try:
+            if not handle(text):
+                post("QUIT")
+        except Exception as error:
+            post("sys", f"Error: {error}")
 
 
 def on_send(event=None):
@@ -584,6 +713,8 @@ def voice_session():
             post("You", heard)
             if not run_voice_command(heard):
                 post("QUIT")
+        except Exception as error:
+            post("sys", f"Error: {error}")
         finally:
             if wake_on:
                 start_recognizer()
@@ -599,13 +730,16 @@ def apply_wake(on):
         if start_recognizer():
             post("sys", "Hey BIMO is ON. Say 'Hey BIMO', wait for 'Yes?', "
                         "then give a command. Or say it all at once.")
+            post("BUBBLE", "Hey BIMO is on. I'm listening.")
         else:
             post("sys", "I couldn't start the microphone. "
                         "Check Windows microphone settings.")
+            post("BUBBLE", "I couldn't start the microphone.")
             post("WAKE_OFF")
     else:
         stop_recognizer()
         post("sys", "Hey BIMO is OFF.")
+        post("BUBBLE", "Hey BIMO is off.")
 
 
 def on_wake_toggle():
@@ -619,18 +753,80 @@ def on_close():
     root.destroy()
 
 
+def toggle_chat():
+    if chat_win.state() == "withdrawn":
+        x = root.winfo_x() - 470
+        if x < 0:
+            x = root.winfo_x() + CW + 10
+        y = max(0, min(root.winfo_y() - 260, sh - 700))
+        chat_win.geometry(f"460x640+{x}+{y}")
+        chat_win.deiconify()
+        chat_win.lift()
+        entry.focus_force()
+    else:
+        chat_win.withdraw()
+
+
+# ---------- Mouse: drag, click and right-click menu ----------
+drag = {"dx": 0, "dy": 0, "sx": 0, "sy": 0, "moved": False}
+
+
+def on_press(e):
+    drag["dx"] = e.x_root - root.winfo_x()
+    drag["dy"] = e.y_root - root.winfo_y()
+    drag["sx"], drag["sy"] = e.x_root, e.y_root
+    drag["moved"] = False
+
+
+def on_drag(e):
+    if abs(e.x_root - drag["sx"]) > 4 or abs(e.y_root - drag["sy"]) > 4:
+        drag["moved"] = True
+    if drag["moved"]:
+        root.geometry(f"+{e.x_root - drag['dx']}+{e.y_root - drag['dy']}")
+
+
+def on_release(e):
+    if not drag["moved"]:
+        toggle_chat()
+
+
+menu = tk.Menu(root, tearoff=0)
+menu.add_command(label="Open / hide chat", command=toggle_chat)
+menu.add_command(label="Listen now (Mic)", command=on_mic)
+menu.add_checkbutton(label="Hey BIMO (hands-free)", variable=wake_var,
+                     command=on_wake_toggle)
+menu.add_separator()
+menu.add_command(label="Quit BIMO", command=on_close)
+
+
+def show_menu(e):
+    try:
+        menu.tk_popup(e.x_root, e.y_root)
+    finally:
+        menu.grab_release()
+
+
+canvas.bind("<ButtonPress-1>", on_press)
+canvas.bind("<B1-Motion>", on_drag)
+canvas.bind("<ButtonRelease-1>", on_release)
+canvas.bind("<Button-3>", show_menu)
+
 entry.bind("<Return>", on_send)
 send_btn.config(command=on_send)
 mic_btn.config(command=on_mic)
 wake_check.config(command=on_wake_toggle)
-root.protocol("WM_DELETE_WINDOW", on_close)
 
 post("sys", "Type a command and press Enter, tap Mic, or tick 'Hey BIMO' "
             "for hands-free.\n"
             "Try: what time is it, open notepad, tell me a joke, what can you do.")
+if char_img is None:
+    post("sys", "I couldn't find bimo_character.png in my folder, so I'm using "
+                "a plain badge. Put the image files next to bimo.py.")
 run_in_thread(voice_worker)
-run_in_thread(say, "Hello, I'm BIMO.")
-entry.focus()
+run_in_thread(say, "Hi, I'm BIMO! Click me to chat, or right-click for options.")
+if SHOW_CHAT_AT_START:
+    root.after(300, toggle_chat)
 poll()
+animate()
 root.mainloop()
 stop_recognizer()
