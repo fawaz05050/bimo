@@ -8,6 +8,8 @@ import subprocess
 import threading
 import time
 import tkinter as tk
+import urllib.parse
+import urllib.request
 import webbrowser
 from tkinter import scrolledtext
 
@@ -43,6 +45,14 @@ FOLDERS = {
     "desktop": os.path.join(HOME, "Desktop"),
 }
 
+PROCS = {
+    "notepad": "notepad.exe",
+    "calculator": "CalculatorApp.exe",
+    "paint": "mspaint.exe",
+    "chrome": "chrome.exe",
+    "vscode": "Code.exe",
+}
+
 JOKES = [
     "Why do programmers prefer dark mode? Because light attracts bugs.",
     "Why did the developer go broke? He used up all his cache.",
@@ -62,8 +72,10 @@ COMMANDS = [
     "volume up", "volume down", "mute", "take a screenshot",
     "battery status", "memory status", "tell me a joke",
     "set timer one minute", "set timer five minutes", "set timer ten minutes",
-    "exit", "goodbye",
-] + [f"open {name}" for name in list(APPS) + list(FOLDERS)]
+    "exit", "goodbye", "lock pc", "shut down", "cancel shutdown",
+    "what is the weather", "play a song",
+] + [f"open {name}" for name in list(APPS) + list(FOLDERS)] \
+  + [f"close {name}" for name in PROCS]
 
 
 # ---------- Shared state ----------
@@ -394,6 +406,71 @@ def search_web(command):
     say(f"Searching for {query}.")
 
 
+def lock_pc():
+    say("Locking your PC.")
+    time.sleep(1.5)
+    subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"],
+                   creationflags=NO_WINDOW)
+
+
+def shutdown_pc():
+    subprocess.run(["shutdown", "/s", "/t", "30"], creationflags=NO_WINDOW)
+    say("Shutting down in 30 seconds. Say cancel shutdown to stop it.")
+
+
+def cancel_shutdown():
+    subprocess.run(["shutdown", "/a"], creationflags=NO_WINDOW)
+    say("Shutdown cancelled.")
+
+
+def close_app(command):
+    for name, exe in PROCS.items():
+        if name in command:
+            result = subprocess.run(["taskkill", "/IM", exe],
+                                    capture_output=True, text=True,
+                                    creationflags=NO_WINDOW)
+            say(f"Closing {name}." if result.returncode == 0
+                else f"{name} doesn't seem to be open.")
+            return
+    say("I don't know that app yet.")
+
+
+def weather(command):
+    place = command.split(" in ", 1)[1].strip() if " in " in command else ""
+    try:
+        url = "https://wttr.in/" + urllib.parse.quote(place) + "?format=%C,+%t"
+        req = urllib.request.Request(url, headers={"User-Agent": "curl/8.0"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            text = r.read().decode("utf-8", "ignore").strip()
+        text = text.replace("\u00b0C", " degrees").replace("+", "")
+        text = text.replace("-", "minus ")
+        where = f" in {place}" if place else ""
+        say(f"Weather{where}: {text}.")
+    except Exception:
+        say("I couldn't get the weather. Check your internet.")
+
+
+def play_song(command):
+    query = command.replace("play", "", 1).strip()
+    if not query:
+        say("What should I play?")
+        return
+    search = ("https://www.youtube.com/results?search_query="
+              + urllib.parse.quote_plus(query))
+    url = search
+    try:
+        req = urllib.request.Request(search, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            html = r.read().decode("utf-8", "ignore")
+        m = re.search(r'"videoId":"([\w-]{11})"', html)
+        if m:
+            url = "https://www.youtube.com/watch?v=" + m.group(1)
+    except Exception:
+        pass
+    webbrowser.open(url)
+    say(f"Playing {query}.")
+
+
 def help_me():
     say("I can tell the time and date, open apps and folders, search the web, "
         "change the volume, take screenshots, check battery and memory, "
@@ -409,6 +486,18 @@ def handle(command):
     if command in ("exit", "quit", "bye", "goodbye"):
         say("Goodbye!")
         return False
+    elif command.startswith("play "):
+        play_song(command)
+    elif "cancel shutdown" in command:
+        cancel_shutdown()
+    elif "shut down" in command or "shutdown" in command:
+        shutdown_pc()
+    elif command.startswith("lock"):
+        lock_pc()
+    elif command.startswith("close "):
+        close_app(command)
+    elif "weather" in command:
+        weather(command)
     elif "timer" in command or command.startswith("remind"):
         set_timer(command)
     elif command.startswith("note "):
@@ -455,6 +544,9 @@ def run_voice_command(command):
     if command == "search":
         query = ask("What should I search for?")
         return handle("search " + query) if query else True
+    if command == "play a song":
+        query = ask("What should I play?")
+        return handle("play " + query) if query else True
     if command == "make a note":
         text = ask("What should I note?")
         return handle("note " + text) if text else True
